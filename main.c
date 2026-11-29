@@ -21,6 +21,7 @@
 #include "bluetooth.h"
 #include "led.h"
 #include "servo.h"
+#include "lcd.h"
 
 // Wait about the given number of milliseconds.
 // Each SysCtlDelay loop is 3 clocks.
@@ -94,6 +95,9 @@ int main(void)
 	
     init();
     Auth_Init(); //inti the auth system
+	
+   	LCD_Init();
+    LCD_ShowStatus("DOOR LOCKED", "ENTER PIN");
     RGB_Set(LED_RED);          // LOCKED at start-up
     BT_Flush();                // discard anything received during start-up
 
@@ -153,6 +157,8 @@ int main(void)
 		            (!pin_invalid && pin_length == 6) ? received_pin : ""))
 		        {
 		            RGB_Set(LED_GREEN);
+								LCD_ShowStatus("ACCESS GRANTED", "DOOR UNLOCKED");  // NEW
+
 		            hold_ticks = UNLOCK_TICKS;
 		            BT_TX_String("\r\nAccess granted\r\n");
 		            UARTprintf("Authentication successful\n");
@@ -160,6 +166,7 @@ int main(void)
 		        else
 		        {
 		            RGB_Set(LED_YELLOW);
+								LCD_ShowStatus("INVALID PIN", "TRY AGAIN");  // NEW
 		            hold_ticks = FAIL_TICKS;
 		            BT_TX_String("\r\nAccess denied\r\n");
 		            UARTprintf("Authentication failed\n");
@@ -232,6 +239,7 @@ int main(void)
             if(hold_ticks == 5)
             {
                 RGB_Set(LED_RED);
+							  LCD_ShowStatus("DOOR LOCKED", "ENTER PIN");  // NEW
                 // Servo_Lock();     // hook for the servo
                 UARTprintf("Locked\n");
             }
