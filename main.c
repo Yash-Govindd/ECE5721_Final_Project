@@ -17,7 +17,7 @@
 // PIN bytes are never echoed to Bluetooth or the debug terminal.
 //   correct PIN      -> green LED for 5 s: a door switch press can unlock a door
 //   wrong PIN        -> yellow LED for 2 s
-//   3 wrong in a row -> lockout for 30 s (lockout.c)
+//   3 wrong in a row -> EEPROM-backed lockout for 30 s (auth.c)
 // Door switch 1 (SW1, PF4) = driver door, door switch 2 (SW2, PF0) = passenger
 // door (switches.c, door.c).  A press locks or unlocks that door and sends its
 // status on CAN (can_bus.c).  An unlocked door locks itself after 30 s (door.c).
@@ -37,6 +37,9 @@
 #include "door.h"
 #include "lockout.h"
 #include "status_leds.h"
+#include "lcd.h"
+#include <stdio.h>
+
 
 // Wait about the given number of milliseconds.
 // Each SysCtlDelay loop is 3 clocks.
@@ -70,11 +73,12 @@ void init(void)
     ROM_GPIOPinTypeUART(GPIO_PORTA_BASE, GPIO_PIN_0 | GPIO_PIN_1);
     UARTStdioConfig(0, 115200, ROM_SysCtlClockGet());
 
+    SecurityWatchdog_Init();  // reset the board if the main loop hangs
     BT_Init();
     Switches_Init();   // door switches: the onboard SW1 (PF4) / SW2 (PF0)
     RGB_Init();
-    CAN_Init();
     Door_Init();       // door LEDs and the servos (Servo_Init), both locked
+    CAN_Init();
 
     ROM_IntMasterEnable();
 }
@@ -85,19 +89,36 @@ int main(void)
     bool sw1_was = false;
     bool sw2_was = false;
     char received_line[40];  // PIN or CHANGEPIN command (no dynamic allocation).
+	  char lcd_line[17];  // 16 LCD characters + null terminator
     uint8_t line_length = 0;
     uint32_t hold_ticks = 0;  // counts down while green or yellow is shown
     bool line_invalid = false;
     bool unlocked = false;     // PIN accepted, inside the 5 s window to unlock a door?
+		bool lcd_was_locked_out = false;
     tCANMsgObject frame;       // a received CAN frame...
     uint8_t data[8];           // ...and its data bytes
 	
     init();
     RGB_Set(LED_RED);         // Locked even if EEPROM initialization fails.
-    SecurityWatchdog_Init(); // Starts before EEPROM reads (hung setup resets).
     Auth_Init();             // Restores PIN, failure count and lockout from EEPROM.
+	  LCD_Init();
+		lcd_was_locked_out = Auth_IsLockedOut();
+
+    if (!Auth_IsReady())
+    {
+       LCD_ShowStatus("STORAGE ERROR", "SYSTEM LOCKED");
+    }
+    else if (Auth_IsLockedOut())
+    {
+       LCD_ShowStatus("SYSTEM LOCKED", "PLEASE WAIT");
+    }
+    else
+    {
+       LCD_ShowStatus("DOOR LOCKED", "ENTER PIN");
+    }
     BT_Flush();                // discard anything received during start-up
-    CAN_SendState(STATE_LOCKED);
+    CAN_SendState(Auth_IsReady() && Auth_IsLockedOut() ?
+                  STATE_LOCKOUT : STATE_LOCKED);
 
     //UARTprintf("\HC-02 bluetooth started\n");
     UARTprintf("\nBluetooth authentication demo started\n");
@@ -153,6 +174,8 @@ int main(void)
                     {
                         case SEC_ACCESS_GRANTED:
                             RGB_Set(LED_GREEN);
+												// LCD: PIN accepted
+                            LCD_ShowStatus("ACCESS GRANTED", "PRESS DOOR SW");
                             hold_ticks = UNLOCK_TICKS;
                             unlocked = true;      // a door switch can unlock a door now
                             BT_TX_String("\r\nAccess granted\r\n");
@@ -161,6 +184,7 @@ int main(void)
                             break;
 
                         case SEC_PIN_CHANGED:
+													  LCD_ShowStatus("PIN CHANGED", "SUCCESS");
                             BT_TX_String("\r\nPIN changed\r\n");
                             UARTprintf("PIN changed successfully\n");
                             break;
@@ -168,8 +192,17 @@ int main(void)
                         case SEC_LOCKED_OUT:
                         case SEC_STORAGE_ERROR:
                             RGB_Set(LED_RED);
+														if (result == SEC_STORAGE_ERROR)
+														{
+																LCD_ShowStatus("STORAGE ERROR", "SYSTEM LOCKED");
+														}
+														else
+														{
+																LCD_ShowStatus("SYSTEM LOCKED", "WAIT 30 SECONDS");
+														}
                             hold_ticks = 0U;
                             unlocked = false;
+                            Door_LockAll();  // lock both doors when access is denied
                             if (result == SEC_STORAGE_ERROR)
                             {
                                 BT_TX_String("\r\nSecurity storage error; locked\r\n");
@@ -183,20 +216,34 @@ int main(void)
                             UARTprintf("Authentication unavailable; locked\n");
                             break;
 
-                        case SEC_ACCESS_DENIED:
-                        default:
-                            RGB_Set(LED_YELLOW);
-                            hold_ticks = FAIL_TICKS;
-                            unlocked = false;     // doors stay as they are
-                            BT_TX_String("\r\nAccess denied\r\n");
-                            UARTprintf("Authentication failed (%u attempts)\n",
-                                       Auth_GetFailedAttempts());
-                            CAN_SendState(STATE_FAILED);
-                            if(Lockout_Check())    // 3 wrong PINs in a row
-                            {
-                                hold_ticks = 0U;
-                            }
-                            break;
+                        
+													case SEC_ACCESS_DENIED:
+													default:
+															RGB_Set(LED_YELLOW);
+															hold_ticks = FAIL_TICKS;
+															unlocked = false;
+
+															// Display number of failed PIN attempts
+															snprintf(lcd_line, sizeof(lcd_line),
+																			 "ATTEMPTS: %u/3",
+																			 (unsigned int)Auth_GetFailedAttempts());
+
+															LCD_ShowStatus("INVALID PIN", lcd_line);
+
+															BT_TX_String("\r\nAccess denied\r\n");
+															UARTprintf("Authentication failed (%u attempts)\n",
+																				 Auth_GetFailedAttempts());
+															CAN_SendState(STATE_FAILED);
+
+															if(Lockout_Check())
+															{
+																	hold_ticks = 0U;
+
+																	// Override the failed-attempt message during lockout
+																	LCD_ShowStatus("SYSTEM LOCKED", "WAIT 30 SECONDS");
+															}
+															break;
+
                     }
                 }
                 line_length = 0U;
@@ -213,6 +260,16 @@ int main(void)
             {
                 line_invalid = true;
             }
+        }
+
+        // revokes access and secure both doors if EEPROM security locks out
+        if (Auth_IsLockedOut() &&
+            (unlocked || Door_IsUnlocked(DOOR_DRIVER) ||
+             Door_IsUnlocked(DOOR_PASSENGER)))
+        {
+            unlocked = false;
+            hold_ticks = 0U;
+            Door_LockAll();
         }
 
         // Door switch 1 = driver door, door switch 2 = passenger door.
@@ -248,6 +305,12 @@ int main(void)
 
         // Lockout (3 wrong PINs): blink yellow, then back to LOCKED.
         Lockout_Tick();
+				if (lcd_was_locked_out && !Auth_IsLockedOut())
+					{
+						LCD_ShowStatus("DOOR LOCKED", "ENTER PIN");
+					}
+
+					lcd_was_locked_out = Auth_IsLockedOut();
 
         // An unlocked door locks itself 30 s after it was unlocked (door.c).
         Door_Tick();
@@ -256,13 +319,34 @@ int main(void)
         if(hold_ticks > 0)
         {
             hold_ticks--;
-            if(hold_ticks == 0U)
-            {
-                RGB_Set(LED_RED);
-                unlocked = false;   // the 5 s window to unlock a door is over
-                UARTprintf("Timer expired, enter pin to unlock\n");
-                CAN_SendState(STATE_LOCKED);
-            }
+            
+						if(hold_ticks == 0U)
+						{
+								RGB_Set(LED_RED);
+								unlocked = false;
+
+								if (Auth_IsLockedOut())
+								{
+										LCD_ShowStatus("SYSTEM LOCKED", "PLEASE WAIT");
+								}
+								else if (!Auth_IsReady())
+								{
+										LCD_ShowStatus("STORAGE ERROR", "SYSTEM LOCKED");
+								}
+								else if (Door_IsUnlocked(DOOR_DRIVER) ||
+												 Door_IsUnlocked(DOOR_PASSENGER))
+								{
+										LCD_ShowStatus("DOOR UNLOCKED", "AUTO LOCK ACTIVE");
+								}
+								else
+								{
+										LCD_ShowStatus("DOOR LOCKED", "ENTER PIN");
+								}
+
+								UARTprintf("Timer expired, enter pin to unlock\n");
+								CAN_SendState(STATE_LOCKED);
+						}
+
         }
         /* never refresh a stalled main loop from an interrupt handler. */
         SecurityWatchdog_Feed();
