@@ -1,3 +1,4 @@
+
 /*
  * Filename: servo.c
  *
@@ -135,7 +136,7 @@ void Servo_Init(void)
     // Down-count mode: low on load, high on CMP down -> high time = CMP counts
     PWM0_0_CTL  = 0;
     PWM0_0_GENA = 0x000000C8;
-    PWM0_0_GENB = 0x000000C8;
+    PWM0_0_GENB = 0x00000C08;
     PWM0_0_LOAD = SERVO_PERIOD - 1;     // period = (LOAD+1) PWM clocks
     PWM0_0_CMPA = (SERVO_LOCK_PULSE_US * (PWM_CLOCK / 1000000UL));
     PWM0_0_CMPB = (SERVO_LOCK_PULSE_US * (PWM_CLOCK / 1000000UL));
