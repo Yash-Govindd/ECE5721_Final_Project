@@ -14,13 +14,15 @@
 //*****************************************************************************
 // Door status LEDs: one green (unlocked) and one red (locked) LED per door,
 // each on a GPIO pin with a resistor (about 330 ohm) to GND.
-//   Driver door:    green PD0, red PD1
+//   Driver door:    green PA2, red PA3
 //   Passenger door: green PD2, red PD3
+// (Not PD0/PD1: on the LaunchPad they are tied to PB6/PB7, the servo outputs.)
 // Nothing breaks if the LEDs are not wired up.
 //*****************************************************************************
 
-static const uint8_t green_pin[DOOR_COUNT] = { GPIO_PIN_0, GPIO_PIN_2 };
-static const uint8_t red_pin[DOOR_COUNT]   = { GPIO_PIN_1, GPIO_PIN_3 };
+static const uint32_t led_port[DOOR_COUNT] = { GPIO_PORTA_BASE, GPIO_PORTD_BASE };
+static const uint8_t green_pin[DOOR_COUNT] = { GPIO_PIN_2, GPIO_PIN_2 };
+static const uint8_t red_pin[DOOR_COUNT]   = { GPIO_PIN_3, GPIO_PIN_3 };
 
 // The door status frame each door sends on CAN.
 static const uint32_t status_object[DOOR_COUNT] = { CAN_OBJ_DOOR1, CAN_OBJ_DOOR2 };
@@ -36,7 +38,7 @@ static void Door_Apply(uint8_t door)
     /* Update door status LEDs */
 
     ROM_GPIOPinWrite(
-        GPIO_PORTD_BASE,
+        led_port[door],
         green_pin[door] | red_pin[door],
         unlocked[door] ? green_pin[door] : red_pin[door]);
 
@@ -73,12 +75,16 @@ void Door_Init(void)
 {
     uint8_t door;
 
+    ROM_SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOA);
     ROM_SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOD);
+    while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOA))
+    {
+    }
     while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOD))
     {
     }
-    ROM_GPIOPinTypeGPIOOutput(GPIO_PORTD_BASE,
-                              GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_2 | GPIO_PIN_3);
+    ROM_GPIOPinTypeGPIOOutput(GPIO_PORTA_BASE, GPIO_PIN_2 | GPIO_PIN_3);
+    ROM_GPIOPinTypeGPIOOutput(GPIO_PORTD_BASE, GPIO_PIN_2 | GPIO_PIN_3);
 
     Servo_Init();
 
