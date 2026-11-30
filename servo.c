@@ -36,8 +36,8 @@
 #define SERVO_FREQUENCY_HZ     50UL
 #define SERVO_PERIOD           (PWM_CLOCK / SERVO_FREQUENCY_HZ)   // = 40,000 counts
 
-#define SERVO_LOCK_PULSE_US    1000UL           // 1 ms = locked position
-#define SERVO_UNLOCK_PULSE_US  2000UL           // 2 ms = unlocked position
+#define SERVO_LOCK_PULSE_US    1100UL           // 1 ms = locked position
+#define SERVO_UNLOCK_PULSE_US  1900UL           // 2 ms = unlocked position
 
 #define SERVO_RELEASE_AFTER_MOVE  1             // 1 = stop the pulses after a move
 #define SERVO_MOVE_MS             800UL         // time the servo gets to arrive

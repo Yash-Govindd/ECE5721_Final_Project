@@ -1,10 +1,8 @@
 
 
 // interrupts at timeout, resets mcu on second timeout
+#include "header.h"
 #include "watchdog.h"
-#include "driverlib/watchdog.h"
-#include "driverlib/sysctl.h"
-#include "inc/hw_memmap.h"
 
 #define WDOG_FIRST_TIMEOUT_SECONDS 2U
 

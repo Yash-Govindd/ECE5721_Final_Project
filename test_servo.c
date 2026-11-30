@@ -3,11 +3,8 @@
 Description: test for servo lock/unlock 
 */
 
-#include <stdint.h>
+#include "header.h"
 #include "servo.h"
-#include "inc/hw_memmap.h"
-#include "driverlib/gpio.h"
-#include "driverlib/sysctl.h"
 
 #define TEST_DELAY_MS 2000U
 

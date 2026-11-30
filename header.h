@@ -22,6 +22,7 @@
 #include "driverlib/sysctl.h"
 #include "driverlib/uart.h"
 #include "utils/uartstdio.h"
+#include "driverlib/watchdog.h"
 
 /* Function decleration */
 void blink(void);
