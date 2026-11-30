@@ -17,7 +17,7 @@
 // PIN bytes are never echoed to Bluetooth or the debug terminal.
 //   correct PIN      -> green LED for 5 s: a door switch press can unlock a door
 //   wrong PIN        -> yellow LED for 2 s
-//   3 wrong in a row -> lockout for 30 s (lockout.c)
+//   3 wrong in a row -> EEPROM-backed lockout for 30 s (auth.c)
 // Door switch 1 (SW1, PF4) = driver door, door switch 2 (SW2, PF0) = passenger
 // door (switches.c, door.c).  A press locks or unlocks that door and sends its
 // status on CAN (can_bus.c).  An unlocked door locks itself after 30 s (door.c).
@@ -70,11 +70,12 @@ void init(void)
     ROM_GPIOPinTypeUART(GPIO_PORTA_BASE, GPIO_PIN_0 | GPIO_PIN_1);
     UARTStdioConfig(0, 115200, ROM_SysCtlClockGet());
 
+    SecurityWatchdog_Init();  // reset the board if the main loop hangs
     BT_Init();
     Switches_Init();   // door switches: the onboard SW1 (PF4) / SW2 (PF0)
     RGB_Init();
-    CAN_Init();
     Door_Init();       // door LEDs and the servos (Servo_Init), both locked
+    CAN_Init();
 
     ROM_IntMasterEnable();
 }
@@ -94,10 +95,10 @@ int main(void)
 	
     init();
     RGB_Set(LED_RED);         // Locked even if EEPROM initialization fails.
-    SecurityWatchdog_Init(); // Starts before EEPROM reads (hung setup resets).
     Auth_Init();             // Restores PIN, failure count and lockout from EEPROM.
     BT_Flush();                // discard anything received during start-up
-    CAN_SendState(STATE_LOCKED);
+    CAN_SendState(Auth_IsReady() && Auth_IsLockedOut() ?
+                  STATE_LOCKOUT : STATE_LOCKED);
 
     //UARTprintf("\HC-02 bluetooth started\n");
     UARTprintf("\nBluetooth authentication demo started\n");
@@ -170,6 +171,7 @@ int main(void)
                             RGB_Set(LED_RED);
                             hold_ticks = 0U;
                             unlocked = false;
+                            Door_LockAll();  // lock both doors when access is denied
                             if (result == SEC_STORAGE_ERROR)
                             {
                                 BT_TX_String("\r\nSecurity storage error; locked\r\n");
@@ -213,6 +215,16 @@ int main(void)
             {
                 line_invalid = true;
             }
+        }
+
+        // revokes access and secure both doors if EEPROM security locks out
+        if (Auth_IsLockedOut() &&
+            (unlocked || Door_IsUnlocked(DOOR_DRIVER) ||
+             Door_IsUnlocked(DOOR_PASSENGER)))
+        {
+            unlocked = false;
+            hold_ticks = 0U;
+            Door_LockAll();
         }
 
         // Door switch 1 = driver door, door switch 2 = passenger door.
