@@ -15,7 +15,14 @@
 //
 // Phone sends a six-digit PIN or CHANGEPIN oldPIN newPIN, ending in Enter.
 // PIN bytes are never echoed to Bluetooth or the debug terminal.
-// Pressing SW1 or SW2 sends a message to the phone.
+//   correct PIN      -> green LED for 5 s: a door switch press can unlock a door
+//   wrong PIN        -> yellow LED for 2 s
+//   3 wrong in a row -> lockout for 30 s (lockout.c)
+// Door switch 1 (SW1, PF4) = driver door, door switch 2 (SW2, PF0) = passenger
+// door (switches.c, door.c).  A press locks or unlocks that door and sends its
+// status on CAN (can_bus.c).  An unlocked door locks itself after 30 s (door.c).
+// CAN0 on PB4 (Rx) / PB5 (Tx) goes through the CAN transceiver to the USB-CAN
+// adapter and Cangaroo on the PC.
 
 #include "header.h"
 #include "auth.h"
@@ -25,6 +32,11 @@
 #include "security_commands.h"
 #include "watchdog.h"
 #include <string.h>
+#include "switches.h"
+#include "can_bus.h"
+#include "door.h"
+#include "lockout.h"
+#include "status_leds.h"
 
 // Wait about the given number of milliseconds.
 // Each SysCtlDelay loop is 3 clocks.
@@ -37,30 +49,11 @@ void delay_ms(uint32_t ms)
 }
 
 //*****************************************************************************
-// Buttons: SW1 (PF4) and SW2 (PF0).  Each reads 0 while pressed.
-//*****************************************************************************
-
-void Buttons_Init(void)
-{
-    ROM_SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOF);
-
-    // PF0 is locked at reset (it can also be the NMI input), so unlock it
-    // before it can be set up as a normal input.
-    HWREG(GPIO_PORTF_BASE + GPIO_O_LOCK) = GPIO_LOCK_KEY;
-    HWREG(GPIO_PORTF_BASE + GPIO_O_CR) |= GPIO_PIN_0;
-    HWREG(GPIO_PORTF_BASE + GPIO_O_LOCK) = 0;
-
-    ROM_GPIOPinTypeGPIOInput(GPIO_PORTF_BASE, GPIO_PIN_0 | GPIO_PIN_4);
-    ROM_GPIOPadConfigSet(GPIO_PORTF_BASE, GPIO_PIN_0 | GPIO_PIN_4,
-                         GPIO_STRENGTH_2MA, GPIO_PIN_TYPE_STD_WPU);
-}
-
-//*****************************************************************************
 // Program
 //*****************************************************************************
 
 // The main loop runs every 10 ms, so these are counts of 10 ms steps.
-#define UNLOCK_TICKS  500    // stay green for 5 s, then lock again
+#define UNLOCK_TICKS  500    // green for 5 s: the time to press a door switch
 #define FAIL_TICKS    200    // stay yellow for 2 s, then back to locked
 
 void init(void)
@@ -78,10 +71,10 @@ void init(void)
     UARTStdioConfig(0, 115200, ROM_SysCtlClockGet());
 
     BT_Init();
-    Buttons_Init();
+    Switches_Init();   // door switches: the onboard SW1 (PF4) / SW2 (PF0)
     RGB_Init();
-    Servo_Init();      // Start the physical lock in its locked position.
-    Servo_Lock();
+    CAN_Init();
+    Door_Init();       // door LEDs and the servos (Servo_Init), both locked
 
     ROM_IntMasterEnable();
 }
@@ -95,14 +88,18 @@ int main(void)
     uint8_t line_length = 0;
     uint32_t hold_ticks = 0;  // counts down while green or yellow is shown
     bool line_invalid = false;
+    bool unlocked = false;     // PIN accepted, inside the 5 s window to unlock a door?
+    tCANMsgObject frame;       // a received CAN frame...
+    uint8_t data[8];           // ...and its data bytes
 	
     init();
     RGB_Set(LED_RED);         // Locked even if EEPROM initialization fails.
     SecurityWatchdog_Init(); // Starts before EEPROM reads (hung setup resets).
     Auth_Init();             // Restores PIN, failure count and lockout from EEPROM.
     BT_Flush();                // discard anything received during start-up
+    CAN_SendState(STATE_LOCKED);
 
-    //UARTprintf("\nHC-02 bluetooth test started\n");
+    //UARTprintf("\HC-02 bluetooth started\n");
     UARTprintf("\nBluetooth authentication demo started\n");
     UARTprintf("Pair the phone with the Bluetooth module first (module pairing PIN 1234),\n");
     UARTprintf("then connect with Serial Bluetooth Terminal on Phone.\n");
@@ -111,7 +108,8 @@ int main(void)
         UARTprintf("EEPROM ERROR: access disabled. Do not erase automatically.\n");
     else if (Auth_IsLockedOut())
         UARTprintf("Authentication locked out after reset.\n");
-    //UARTprintf("Send r, g, b or o from the phone to change the LED.\n");
+    UARTprintf("Door switch 1 (SW1, PF4) = driver door, switch 2 (SW2, PF0) = passenger door.\n");
+    UARTprintf("CAN: classical CAN, %d bit/s, PB4 (Rx) / PB5 (Tx).\n", CAN_BIT_RATE);
 
     while(1)
     {
@@ -120,6 +118,20 @@ int main(void)
         while (BT_RX_Available())
         {
             uint8_t c = BT_RX_Read();
+
+            // Ignore bytes that cannot be part of a PIN (e.g. 0xFF noise if the link drops)
+            if(!((c >= ' ' && c <= '~') || c == '\r' || c == '\n'))
+            {
+                continue;
+            }
+
+            // Locked out (lockout.c): ignore everything the phone sends.
+            if(Lockout_Active())
+            {
+                line_length = 0U;
+                line_invalid = false;
+                continue;
+            }
 
             if (c == '\r' || c == '\n')
             {
@@ -142,9 +154,10 @@ int main(void)
                         case SEC_ACCESS_GRANTED:
                             RGB_Set(LED_GREEN);
                             hold_ticks = UNLOCK_TICKS;
-                            Servo_Unlock();
+                            unlocked = true;      // a door switch can unlock a door now
                             BT_TX_String("\r\nAccess granted\r\n");
                             UARTprintf("Authentication successful\n");
+                            CAN_SendState(STATE_UNLOCKED);
                             break;
 
                         case SEC_PIN_CHANGED:
@@ -155,12 +168,18 @@ int main(void)
                         case SEC_LOCKED_OUT:
                         case SEC_STORAGE_ERROR:
                             RGB_Set(LED_RED);
-                            Servo_Lock();
                             hold_ticks = 0U;
+                            unlocked = false;
                             if (result == SEC_STORAGE_ERROR)
+                            {
                                 BT_TX_String("\r\nSecurity storage error; locked\r\n");
+                                CAN_SendState(STATE_LOCKED);
+                            }
                             else
+                            {
                                 BT_TX_String("\r\nToo many attempts; locked\r\n");
+                                Lockout_Check();   // blink yellow + CAN lockout state
+                            }
                             UARTprintf("Authentication unavailable; locked\n");
                             break;
 
@@ -168,9 +187,15 @@ int main(void)
                         default:
                             RGB_Set(LED_YELLOW);
                             hold_ticks = FAIL_TICKS;
+                            unlocked = false;     // doors stay as they are
                             BT_TX_String("\r\nAccess denied\r\n");
                             UARTprintf("Authentication failed (%u attempts)\n",
                                        Auth_GetFailedAttempts());
+                            CAN_SendState(STATE_FAILED);
+                            if(Lockout_Check())    // 3 wrong PINs in a row
+                            {
+                                hold_ticks = 0U;
+                            }
                             break;
                     }
                 }
@@ -190,41 +215,42 @@ int main(void)
             }
         }
 
-        /* bluetooth Rx code */
-        
-				// LaunchPad -> Phone: send a message when SW1 or SW2 changes.
-	
-					sw1 = (ROM_GPIOPinRead(GPIO_PORTF_BASE, GPIO_PIN_4) == 0);
-					sw2 = (ROM_GPIOPinRead(GPIO_PORTF_BASE, GPIO_PIN_0) == 0);
+        // Door switch 1 = driver door, door switch 2 = passenger door.
+        // A press toggles that door (door.c): unlocking needs the 5 s window.
+        sw1 = Switch_IsDown(SWITCH_DRIVER);
+        sw2 = Switch_IsDown(SWITCH_PASSENGER);
 
-					if(sw1 && !sw1_was)
-					{
-							BT_TX_String("SW1 pressed\n");
-							UARTprintf("Sent: SW1 pressed\n");
-					}
-					if(!sw1 && sw1_was)
-					{
-							BT_TX_String("SW1 released\n");
-							UARTprintf("Sent: SW1 released\n");
-					}
-					if(sw2 && !sw2_was)
-					{
-							BT_TX_String("SW2 pressed\n");
-							UARTprintf("Sent: SW2 pressed\n");
-					}
-					if(!sw2 && sw2_was)
-					{
-							BT_TX_String("SW2 released\n");
-							UARTprintf("Sent: SW2 released\n");
-					}
-					sw1_was = sw1;
-					sw2_was = sw2;
-       
-			 /* end bluetooth Rx code */
+        if(sw1 && !sw1_was)
+        {
+            Door_Request(DOOR_DRIVER, unlocked);
+        }
+        if(sw2 && !sw2_was)
+        {
+            Door_Request(DOOR_PASSENGER, unlocked);
+        }
+        sw1_was = sw1;
+        sw2_was = sw2;
+
+        /* CAN code */
+        // Report CAN status, and handle a door command sent from the PC
+        // (ID 0x201 / 0x202, data 1 = unlock, 0 = lock).
+        CAN_Poll();
+        if(CAN_Receive(&frame, data))
+        {
+            CAN_PrintFrame(&frame, data);
+            Door_HandleCommand(frame.ui32MsgID, data, frame.ui32MsgLen, unlocked);
+        }
+        /* end CAN code */
 
         // Check the buttons every 10 ms (also debounces them).
         delay_ms(10);
         Auth_Tick(10U);  // Approximate powered-on lockout countdown.
+
+        // Lockout (3 wrong PINs): blink yellow, then back to LOCKED.
+        Lockout_Tick();
+
+        // An unlocked door locks itself 30 s after it was unlocked (door.c).
+        Door_Tick();
 
         // Return to LOCKED (red) when the green or yellow hold time is over.
         if(hold_ticks > 0)
@@ -233,8 +259,9 @@ int main(void)
             if(hold_ticks == 0U)
             {
                 RGB_Set(LED_RED);
-                Servo_Lock();
-                UARTprintf("Locked\n");
+                unlocked = false;   // the 5 s window to unlock a door is over
+                UARTprintf("Timer expired, enter pin to unlock\n");
+                CAN_SendState(STATE_LOCKED);
             }
         }
         /* never refresh a stalled main loop from an interrupt handler. */

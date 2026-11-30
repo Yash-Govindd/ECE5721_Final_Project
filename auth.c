@@ -1,4 +1,3 @@
-
 #include "auth.h"
 #include "eeprom_storage.h"
 #include <string.h>

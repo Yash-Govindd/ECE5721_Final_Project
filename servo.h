@@ -1,8 +1,12 @@
-#ifndef SERVO_H
-#define SERVO_H
+#ifndef SERVO_H_
+#define SERVO_H_
 
 void Servo_Init(void);
-void Servo_Lock(void);
-void Servo_Unlock(void);
+
+void Servo1_Lock(void);
+void Servo1_Unlock(void);
+
+void Servo2_Lock(void);
+void Servo2_Unlock(void);
 
 #endif
