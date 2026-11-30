@@ -1,3 +1,4 @@
+
 /*
  * Filename: main.c
  * 
@@ -12,8 +13,8 @@
 // UART0 is the debug console on the USB
 // UART1_Handler is the UART1 entry of the vector table in startup_keil.s.
 //
-// Commands from the phone:  r = red, g = green, b = blue, o = off.
-// Every byte received is echoed back to the phone.
+// Phone sends a six-digit PIN or CHANGEPIN oldPIN newPIN, ending in Enter.
+// PIN bytes are never echoed to Bluetooth or the debug terminal.
 // Pressing SW1 or SW2 sends a message to the phone.
 
 #include "header.h"
@@ -21,7 +22,9 @@
 #include "bluetooth.h"
 #include "led.h"
 #include "servo.h"
-#include "lcd.h"
+#include "security_commands.h"
+#include "watchdog.h"
+#include <string.h>
 
 // Wait about the given number of milliseconds.
 // Each SysCtlDelay loop is 3 clocks.
@@ -77,7 +80,8 @@ void init(void)
     BT_Init();
     Buttons_Init();
     RGB_Init();
-    // Servo_Init();   // servo not wired into the demo yet
+    Servo_Init();      // Start the physical lock in its locked position.
+    Servo_Lock();
 
     ROM_IntMasterEnable();
 }
@@ -87,114 +91,103 @@ int main(void)
     bool sw1, sw2;
     bool sw1_was = false;
     bool sw2_was = false;
-    char received_pin[7];   //7 characters bc C strings need a /0
-    uint8_t pin_length = 0;
-    uint32_t hold_ticks = 0;   // counts down while the LED shows green or yellow
-	bool pin_invalid = false;
-	bool pin_started = false;
+    char received_line[40];  // PIN or CHANGEPIN command (no dynamic allocation).
+    uint8_t line_length = 0;
+    uint32_t hold_ticks = 0;  // counts down while green or yellow is shown
+    bool line_invalid = false;
 	
     init();
-    Auth_Init(); //inti the auth system
-	
-   	LCD_Init();
-    LCD_ShowStatus("DOOR LOCKED", "ENTER PIN");
-    RGB_Set(LED_RED);          // LOCKED at start-up
+    RGB_Set(LED_RED);         // Locked even if EEPROM initialization fails.
+    SecurityWatchdog_Init(); // Starts before EEPROM reads (hung setup resets).
+    Auth_Init();             // Restores PIN, failure count and lockout from EEPROM.
     BT_Flush();                // discard anything received during start-up
 
     //UARTprintf("\nHC-02 bluetooth test started\n");
     UARTprintf("\nBluetooth authentication demo started\n");
     UARTprintf("Pair the phone with the Bluetooth module first (module pairing PIN 1234),\n");
     UARTprintf("then connect with Serial Bluetooth Terminal on Phone.\n");
-    UARTprintf("Send the six-digit access PIN to test authentication.\n");
+    UARTprintf("Send six digits + Enter, or CHANGEPIN oldPIN newPIN + Enter.\n");
+    if (!Auth_IsReady())
+        UARTprintf("EEPROM ERROR: access disabled. Do not erase automatically.\n");
+    else if (Auth_IsLockedOut())
+        UARTprintf("Authentication locked out after reset.\n");
     //UARTprintf("Send r, g, b or o from the phone to change the LED.\n");
 
     while(1)
     {
-        /* bluetooth code */
-        // Phone -> LaunchPad: echo each byte back and show it on the debug
-        // console.
-        while(BT_RX_Available())
+        /* Bluetooth serial data; unlike the original demo, do not echo
+           passwords or dump received PIN characters to the debug console. */
+        while (BT_RX_Available())
         {
             uint8_t c = BT_RX_Read();
 
-            BT_TX_Byte(c);
-
-            if(c >= ' ' && c <= '~')
+            if (c == '\r' || c == '\n')
             {
-                UARTprintf("RX 0x%02x  '%c'\n", c, c);
+                if (line_length != 0U || line_invalid)
+                {
+                    SecurityCommandResult result;
+                    received_line[line_length] = '\0';
+
+#if defined(ENABLE_WATCHDOG_STALL_TEST)
+
+                    if (!line_invalid && strcmp(received_line, "TESTHANG") == 0)
+                    {
+                        UARTprintf("Deliberately stopping the main loop.\n");
+                        while (1) { } // watchdog deliberately not serviced
+                    }
+#endif
+                    result = Security_ExecuteLine(line_invalid ? "" : received_line);
+                    switch (result)
+                    {
+                        case SEC_ACCESS_GRANTED:
+                            RGB_Set(LED_GREEN);
+                            hold_ticks = UNLOCK_TICKS;
+                            Servo_Unlock();
+                            BT_TX_String("\r\nAccess granted\r\n");
+                            UARTprintf("Authentication successful\n");
+                            break;
+
+                        case SEC_PIN_CHANGED:
+                            BT_TX_String("\r\nPIN changed\r\n");
+                            UARTprintf("PIN changed successfully\n");
+                            break;
+
+                        case SEC_LOCKED_OUT:
+                        case SEC_STORAGE_ERROR:
+                            RGB_Set(LED_RED);
+                            Servo_Lock();
+                            hold_ticks = 0U;
+                            if (result == SEC_STORAGE_ERROR)
+                                BT_TX_String("\r\nSecurity storage error; locked\r\n");
+                            else
+                                BT_TX_String("\r\nToo many attempts; locked\r\n");
+                            UARTprintf("Authentication unavailable; locked\n");
+                            break;
+
+                        case SEC_ACCESS_DENIED:
+                        default:
+                            RGB_Set(LED_YELLOW);
+                            hold_ticks = FAIL_TICKS;
+                            BT_TX_String("\r\nAccess denied\r\n");
+                            UARTprintf("Authentication failed (%u attempts)\n",
+                                       Auth_GetFailedAttempts());
+                            break;
+                    }
+                }
+                line_length = 0U;
+                line_invalid = false;
+            }
+            else if (c >= ' ' && c <= '~')
+            {
+                if (line_length < sizeof(received_line) - 1U)
+                    received_line[line_length++] = (char)c;
+                else
+                    line_invalid = true;
             }
             else
             {
-                UARTprintf("RX 0x%02x\n", c);
+                line_invalid = true;
             }
-            /* end Meher bluetooth code */
-
-  
-        //Nicks demo code
-         //*********************************************
-
-
-		if (c >= '0' && c <= '9')
-		{
-		    pin_started = true;
-		
-		    if (pin_length < 6)
-		    {
-		        received_pin[pin_length++] = (char)c;
-		    }
-		    else
-		    {
-		        pin_invalid = true;
-		    }
-		}
-		else if (c == '\r' || c == '\n')
-		{
-		    if (pin_started)
-		    {
-		        received_pin[pin_length] = '\0';
-		
-		        if (Auth_CheckPIN(
-		            (!pin_invalid && pin_length == 6) ? received_pin : ""))
-		        {
-		            RGB_Set(LED_GREEN);
-								LCD_ShowStatus("ACCESS GRANTED", "DOOR UNLOCKED");  // NEW
-
-		            hold_ticks = UNLOCK_TICKS;
-		            BT_TX_String("\r\nAccess granted\r\n");
-		            UARTprintf("Authentication successful\n");
-		        }
-		        else
-		        {
-		            RGB_Set(LED_YELLOW);
-								LCD_ShowStatus("INVALID PIN", "TRY AGAIN");  // NEW
-		            hold_ticks = FAIL_TICKS;
-		            BT_TX_String("\r\nAccess denied\r\n");
-		            UARTprintf("Authentication failed\n");
-		        }
-		
-		        pin_length = 0;
-		        pin_invalid = false;
-		        pin_started = false;
-		    }
-		}
-		else
-		{
-		    pin_started = true;
-		    pin_invalid = true;
-		}
-
-
-
-           //Meher old rgb test ***************
-         
-            //switch(c)
-           // {
-            //    case 'r': RGB_Set(255, 0, 0); break;
-               // case 'g': RGB_Set(0, 255, 0); break;
-               // case 'b': RGB_Set(0, 0, 255); break;
-               // case 'o': RGB_Set(0, 0, 0);   break;
-               // default:                      break;
-         //   }
         }
 
         /* bluetooth Rx code */
@@ -231,18 +224,20 @@ int main(void)
 
         // Check the buttons every 10 ms (also debounces them).
         delay_ms(10);
+        Auth_Tick(10U);  // Approximate powered-on lockout countdown.
 
         // Return to LOCKED (red) when the green or yellow hold time is over.
         if(hold_ticks > 0)
         {
             hold_ticks--;
-            if(hold_ticks == 5)
+            if(hold_ticks == 0U)
             {
                 RGB_Set(LED_RED);
-							  LCD_ShowStatus("DOOR LOCKED", "ENTER PIN");  // NEW
-                // Servo_Lock();     // hook for the servo
+                Servo_Lock();
                 UARTprintf("Locked\n");
             }
         }
+        /* never refresh a stalled main loop from an interrupt handler. */
+        SecurityWatchdog_Feed();
     }
 }
