@@ -1,22 +1,44 @@
 Keyless Entry system using Bluetooth
-Group project for ECE 4721/5721: a smartphone-based keyless entry node built on the TI TM4C123G LaunchPad. A phone connects over Bluetooth, and sends unlock code via bluetooth to the LaunchPad then drives a servo "door lock", RGB status LEDs.
+
+Group project for ECE 4721/5721: A smartphone based keyless entry prototype built using the TI TM4C123G LaunchPad. An Android phone sends a six digit PIN through a Bluetooth serial module to the LaunchPad. The controller checks the PIN and, when authentication succeeds, allows the user to operate two simulated door locks using the onboard switches. Two servo motors represent the driver and passenger door locking mechanisms.
+
 
 Team: Yashvardhan Govind, Meher Teja Godavarti, Nicholas Brunsden
 
-How it works
-Phone (Android) <--Bluetooth--> Bluetooth module <--UART1 (PB0/PB1)--> TM4C123G LaunchPad
-                                                                         |-- UART0 -> USB -> PC console
-                                                                         |-- PWM -> servo (lock)
-                                                                         |-- RGB LEDs
-                                                                         |-- SW1/SW2
+How it works 
+Android Phone <--Bluetooth--> HC-01 Bluetooth Module
+                                     |
+                                UART1 (PB0/PB1)
+                                     |
+                              TM4C123G LaunchPad
+                                |       |       |
+                     UART0 -> PC  |       |       +--> CAN0 -> CAN Transceiver
+                                |       |                    -> USB-CAN -> PC/Cangaroo
+                      PWM PB6/PB7 |       +--> LCD (PC4/PC5, PE0-PE3)
+                                |           
+                         Two SG90 Servos
+
+Other LaunchPad interfaces: SW1/SW2, onboard RGB LED, and external door-status LEDs.
 Planned authentication protocol
 
-Phone sends an access code.
-The LaunchPad receives and validates the code.
-LaunchPad validates the code and unlock the door(servo motor)
-Lauchpad turns GREEN LED if the Authenciation is succesful and door is unlocked
-Lauchpad turns RED LED if the door is locked
-Lauchpad turns Yellow LED if the Authenciation is unsuccesful
+Authentication and Door Control
+1. The phone connects to the Bluetooth module and sends a 6 digit pin.
+2. The LaunchPad receives the characters through UART1 and checks if the PIN is correct against the value stored in EEPROM.
+3. A correct PIN is signified by a green LED and allows the user a 5 second access window.
+4. SW1 controls the driver door; SW2 controls the passenger door. Unlocking requires a correct password. Manually locking an already unlocked door does not require the PIN.
+5. Each unlocked door automatically relocks after approximately 30 seconds.
+6. A wrong PIN shows a failure indication and increments the saved failed attempt counter.
+7. After three wrong attempts, authentication is blocked for approximately 30 seconds. The lockout is restored after a power cycle, rather than being cleared by a reset.
+
+Bluetooth Commands 
+123456
+CHANGEPIN 123456 654321
+654321
+123456 is the default pin but it can be changed by typing CHANGEPIN followed by old password and new password
+Software only supports one active pin at a time.
+
+
+
 Current code
 Main code (main.c):
 
